@@ -96,6 +96,25 @@ var testPIndexesByName = map[string]*cbgt.PIndex{
 	},
 }
 
+// aliasSourceNamesNoPanic calls getSourceNamesFromAlias, recovering if it
+// panics. The first case in TestSourceNamesForAlias asks for a name that is not
+// in the definition map, which the expansion has to handle -- recover so that
+// regressing that contract fails this one test loudly rather than taking the
+// whole test binary down with it.
+func aliasSourceNamesNoPanic(t *testing.T, name string,
+	indexDefsByName map[string]*cbgt.IndexDef) (rv []string, err error) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("getSourceNamesFromAlias(%q) panicked: %v", name, r)
+		}
+	}()
+
+	// no generation, so the alias cache is bypassed and this exercises the
+	// expansion itself
+	return getSourceNamesFromAlias(name, indexDefsByName, "")
+}
+
 func TestSourceNamesForAlias(t *testing.T) {
 	tests := []struct {
 		alias   string
@@ -152,8 +171,8 @@ func TestSourceNamesForAlias(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		var visitedAliases map[string]bool
-		actualNames, err := sourceNamesForAlias(test.alias, testIndexDefsByName, visitedAliases)
+		actualNames, err := aliasSourceNamesNoPanic(t, test.alias,
+			testIndexDefsByName)
 		if err != test.err {
 			t.Errorf("test %d, expected err %v, got err %v", i, test.err, err)
 		}

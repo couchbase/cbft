@@ -118,18 +118,13 @@ func checkAPIAuth(avh *AuthVersionHandler,
 
 	r := &restRequestParser{req: req}
 
-	perms, err := preparePerms(mgr, r, req.Method, path)
-	if err != nil {
-		requestBody, _ := io.ReadAll(req.Body)
-		rest.PropagateError(w, requestBody, fmt.Sprintf("rest_auth: preparePerms,"+
-			" err: %v", err), http.StatusBadRequest)
-		return false, ""
-	}
-
-	if len(perms) <= 0 {
+	// Resolve the permission template up front
+	permTemplate, authRequired := staticPermForPath(req.Method, path)
+	if !authRequired {
 		return true, ""
 	}
 
+	// Authenticate before expanding that template.
 	addUserAgentHeaderToRequest(req)
 	creds, err := CBAuthWebCreds(req)
 	if err != nil {
@@ -143,6 +138,18 @@ func checkAPIAuth(avh *AuthVersionHandler,
 		}
 
 		return false, ""
+	}
+
+	perms, err := expandPerm(mgr, r, permTemplate, req.Method, path)
+	if err != nil {
+		requestBody, _ := io.ReadAll(req.Body)
+		rest.PropagateError(w, requestBody, fmt.Sprintf("rest_auth: expandPerm,"+
+			" err: %v", err), http.StatusBadRequest)
+		return false, ""
+	}
+
+	if len(perms) <= 0 {
+		return true, ""
 	}
 
 	for _, perm := range perms {
@@ -188,8 +195,25 @@ func checkAPIAuth(avh *AuthVersionHandler,
 
 // --------------------------------------------------------
 
-func sourceNamesForAlias(name string, indexDefsByName map[string]*cbgt.IndexDef,
-	visitedAliases map[string]bool) ([]string, error) {
+// getSourceNamesFromAlias returns the source names a fulltext-alias reads from, as used to build the
+// permission strings checked on every request.
+func getSourceNamesFromAlias(name string, indexDefsByName map[string]*cbgt.IndexDef, defsUUID string) ([]string, error) {
+	if sourceNames, ok := sourceNamesValCache.getAliasNames(name, defsUUID); ok {
+		return sourceNames, nil
+	}
+
+	sourceNames, err := computeSourceNamesForAlias(name, indexDefsByName, defsUUID, nil)
+	if err != nil {
+		return nil, err
+	}
+	sourceNamesValCache.setAliasNames(name, defsUUID, sourceNames)
+
+	return sourceNames, nil
+}
+
+// computeSourceNamesForAlias derives the source names from scratch.
+func computeSourceNamesForAlias(name string, indexDefsByName map[string]*cbgt.IndexDef,
+	defsUUID string, visitedAliases map[string]bool) ([]string, error) {
 	var rv []string
 	if visitedAliases == nil {
 		visitedAliases = make(map[string]bool)
@@ -224,8 +248,8 @@ func sourceNamesForAlias(name string, indexDefsByName map[string]*cbgt.IndexDef,
 						continue
 					}
 					// handle nested aliases with recursive call
-					nestedSources, err := sourceNamesForAlias(aliasTarget,
-						indexDefsByName, visitedAliases)
+					nestedSources, err := computeSourceNamesForAlias(aliasTarget,
+						indexDefsByName, defsUUID, visitedAliases)
 					if err != nil {
 						return nil, err
 					}
@@ -244,7 +268,25 @@ func sourceNamesForAlias(name string, indexDefsByName map[string]*cbgt.IndexDef,
 	return rv, nil
 }
 
+// getSourceNamesFromIndexDef returns the source names an index reads from, as
+// used to build the permission strings checked on every request.
 func getSourceNamesFromIndexDef(indexDef *cbgt.IndexDef) ([]string, error) {
+	if sourceNames, ok := sourceNamesValCache.getIndexNames(
+		indexDef.Name, indexDef.UUID); ok {
+		return sourceNames, nil
+	}
+
+	sourceNames, err := computeSourceNamesFromIndexDef(indexDef)
+	if err != nil {
+		return nil, err
+	}
+	sourceNamesValCache.setIndexNames(indexDef.Name, indexDef.UUID, sourceNames)
+
+	return sourceNames, nil
+}
+
+// computeSourceNamesFromIndexDef derives the source names from scratch.
+func computeSourceNamesFromIndexDef(indexDef *cbgt.IndexDef) ([]string, error) {
 	if len(indexDef.Params) > 0 {
 		bleveParamBytes := []byte(indexDef.Params)
 		docConfig, _, _, err := jsonparser.Get(bleveParamBytes, "doc_config")
@@ -255,17 +297,6 @@ func getSourceNamesFromIndexDef(indexDef *cbgt.IndexDef) ([]string, error) {
 
 		docConfigMode, _, _, _ := jsonparser.Get(docConfig, "mode")
 		if strings.HasPrefix(string(docConfigMode), ConfigModeCollPrefix) {
-			// look up the scope/collection details from the cache.
-			scopeName, collectionNames := metaFieldValCache.getScopeCollectionNames(indexDef.Name)
-			if len(scopeName) > 0 && len(collectionNames) > 0 {
-				sourceNames := make([]string, len(collectionNames))
-				for i := range collectionNames {
-					sourceNames[i] = indexDef.SourceName + ":" + scopeName + ":" + collectionNames[i]
-				}
-				return sourceNames, nil
-			}
-
-			// parse it again if the cache is empty like that in a unit test.
 			bmapping, _, _, err := jsonparser.Get(bleveParamBytes, "mapping")
 			if err != nil {
 				return nil, err
@@ -282,9 +313,20 @@ func getSourceNamesFromIndexDef(indexDef *cbgt.IndexDef) ([]string, error) {
 				return nil, err
 			}
 
-			sourceNames := make([]string, len(colNames))
-			for i, colName := range colNames {
-				sourceNames[i] = indexDef.SourceName + ":" + sName + ":" + colName
+			// synonym collections are read by the index as well, so they need
+			// the same permissions as the indexed collections
+			colNames = append(colNames,
+				getSynonymCollectionsFromMapping(mapping)...)
+
+			sourceNames := make([]string, 0, len(colNames))
+			seen := make(map[string]struct{}, len(colNames))
+			for _, colName := range colNames {
+				if _, exists := seen[colName]; exists {
+					continue
+				}
+				seen[colName] = struct{}{}
+				sourceNames = append(sourceNames,
+					indexDef.SourceName+":"+sName+":"+colName)
 			}
 			return sourceNames, nil
 		}
@@ -401,18 +443,20 @@ func sourceNamesFromReq(mgr definitionLookuper, rp requestParser,
 	method, path string) ([]string, error) {
 	indexName, _ := rp.GetIndexName()
 
-	_, indexDefsByName, err := mgr.GetIndexDefs(false)
+	indexDefs, indexDefsByName, err := mgr.GetIndexDefs(false)
 	if err != nil {
 		return nil, err
 	}
+	defsUUID := indexDefsUUID(indexDefs)
 	if indexName != "" {
 		indexDef, exists := indexDefsByName[indexName]
 		if !exists {
 			// Force refresh of indexDefs and try again.
-			_, indexDefsByName, err = mgr.GetIndexDefs(true)
+			indexDefs, indexDefsByName, err = mgr.GetIndexDefs(true)
 			if err != nil {
 				return nil, err
 			}
+			defsUUID = indexDefsUUID(indexDefs)
 			indexDef, exists = indexDefsByName[indexName]
 			if !exists || indexDef == nil {
 				if method == "PUT" {
@@ -428,8 +472,7 @@ func sourceNamesFromReq(mgr definitionLookuper, rp requestParser,
 		var currSourceNames []string
 		if indexDef.Type == "fulltext-alias" {
 			// this finds the sources in current definition
-			var visitedAliases map[string]bool
-			currSourceNames, err = sourceNamesForAlias(indexName, indexDefsByName, visitedAliases)
+			currSourceNames, err = getSourceNamesFromAlias(indexName, indexDefsByName, defsUUID)
 			if err != nil {
 				return nil, err
 			}
@@ -488,16 +531,29 @@ func sourceNamesFromReq(mgr definitionLookuper, rp requestParser,
 	return nil, fmt.Errorf("invalid pindexName: %s", pindexName)
 }
 
-func preparePerms(mgr definitionLookuper, r requestParser,
-	method, path string) ([]string, error) {
-	perm := restPermsMap[method+":"+path]
+// staticPermForPath resolves the permission template for a request.
+// authRequired is false for the paths that need no permission check here:
+// "none" for the genuinely public ones, and the "{}" templates whose handlers
+// do their own filtering.
+func staticPermForPath(method, path string) (perm string, authRequired bool) {
+	perm = restPermsMap[method+":"+path]
 	if perm == "" {
-		perm = restPermDefault
-	} else if perm == "none" {
-		return nil, nil
-	} else if strings.Index(perm, "{}") >= 0 {
-		return nil, nil // Need dynamic post-filtering of REST response.
+		return restPermDefault, true
 	}
+	if perm == "none" {
+		return "", false
+	}
+	if strings.Index(perm, "{}") >= 0 {
+		return "", false // Need dynamic post-filtering of REST response.
+	}
+
+	return perm, true
+}
+
+// expandPerm turns a permission template into the concrete permissions to
+// check.
+func expandPerm(mgr definitionLookuper, r requestParser,
+	perm, method, path string) ([]string, error) {
 	if strings.Index(perm, "<sourceName>") >= 0 {
 		sourceNames, err := sourceNamesFromReq(mgr, r, method, path)
 		if err != nil {
@@ -520,6 +576,19 @@ func preparePerms(mgr definitionLookuper, r requestParser,
 	}
 
 	return []string{perm}, nil
+}
+
+// preparePerms resolves and expands a request's permissions in one step. The
+// gRPC path uses this: it authenticates before it ever reaches here, so unlike
+// checkAPIAuth it has no reason to keep the two halves apart.
+func preparePerms(mgr definitionLookuper, r requestParser,
+	method, path string) ([]string, error) {
+	perm, authRequired := staticPermForPath(method, path)
+	if !authRequired {
+		return nil, nil
+	}
+
+	return expandPerm(mgr, r, perm, method, path)
 }
 
 func decoratePermStrings(perm, sourceName string) string {
@@ -562,7 +631,10 @@ func findCouchbaseSourceNames(r requestParser, indexName string,
 		if reqType == "REST" {
 			sourceType, _ := rest.ExtractSourceTypeName(req, indexDef, indexName)
 			if sourceType == cbgt.SOURCE_GOCOUCHBASE || sourceType == cbgt.SOURCE_GOCBCORE {
-				return getSourceNamesFromIndexDef(indexDef)
+				// indexDef was unmarshalled from the request body, so its name
+				// and UUID are the caller's to choose: compute the source names
+				// without caching them against that revision.
+				return computeSourceNamesFromIndexDef(indexDef)
 			}
 		}
 	} else if indexDef.Type == "fulltext-alias" {
@@ -573,8 +645,10 @@ func findCouchbaseSourceNames(r requestParser, indexName string,
 			futureIndexDefsByName[k] = v
 		}
 		futureIndexDefsByName[indexName] = indexDef
-		var visitedAliases map[string]bool
-		return sourceNamesForAlias(indexName, futureIndexDefsByName, visitedAliases)
+		// futureIndexDefsByName is the cfg's definitions plus the proposed one,
+		// so it is not a cfg revision: pass no generation, which keeps this
+		// expansion out of the cache.
+		return getSourceNamesFromAlias(indexName, futureIndexDefsByName, "")
 	}
 
 	return nil, nil

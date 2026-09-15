@@ -76,8 +76,7 @@ func (h *FilteredListIndexHandler) ServeHTTP(
 			for indexName, indexDef := range indexDefsByName {
 				var indexDefCopy = *indexDef
 				if indexDefCopy.Type == "fulltext-alias" {
-					var visitedAliases map[string]bool
-					sourceNames, err = sourceNamesForAlias(indexName, indexDefsByName, visitedAliases)
+					sourceNames, err = getSourceNamesFromAlias(indexName, indexDefsByName, indexDefsUUID(indexDefs))
 					if err != nil {
 						rest.PropagateError(w, nil,
 							fmt.Sprintf("rest_list: filteredListIndex, sourceNamesForAlias,"+

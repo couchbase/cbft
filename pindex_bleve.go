@@ -1249,6 +1249,9 @@ func OnDeleteIndex(indexDef *cbgt.IndexDef) {
 	// Reset the metaFieldValCache
 	metaFieldValCache.reset(indexDef.Name)
 
+	// Reset the cached source names of the index
+	sourceNamesValCache.reset(indexDef.Name)
+
 	// Reset QuerySupervisor's entry for last_access_time
 	querySupervisor.deleteEntryForIndex(indexDef.Name)
 

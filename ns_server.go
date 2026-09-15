@@ -1687,6 +1687,9 @@ func RunRecentInfoCache(mgr *cbgt.Manager) {
 	// initialize the metaFieldValCache.
 	refreshMetaFieldValCache(indexDefs)
 
+	// initialize the sourceNamesCache.
+	refreshSourceNamesCache(indexDefs)
+
 	for {
 
 		rd := &recentInfo{
@@ -1749,6 +1752,7 @@ func RunRecentInfoCache(mgr *cbgt.Manager) {
 				if refresh {
 					atomic.StoreUint32(&indexDefsChanged, 0)
 					refreshMetaFieldValCache(indexDefs)
+					refreshSourceNamesCache(indexDefs)
 				}
 
 				break REUSE_CACHE

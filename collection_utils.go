@@ -74,7 +74,11 @@ func refreshMetaFieldValCache(indexDefs *cbgt.IndexDefs) {
 				scope, err := validateScopeCollFromMappings(indexDef.SourceName,
 					im, false, scopeDotCollMode)
 				if err != nil {
-					return
+					// Log, skip and continue to the next index definition.
+					log.Printf("collection_utils: refreshMetaFieldValCache,"+
+						" validateScopeCollFromMappings, indexName: %v, err: %v",
+						indexDef.Name, err)
+					continue
 				}
 				_ = initMetaFieldValCache(indexDef.Name, indexDef.SourceName, im, scope)
 			}
