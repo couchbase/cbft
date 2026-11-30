@@ -43,10 +43,7 @@ type logWriter struct {
 
 	// writer caches the active encryption callback returned by WriterHook,
 	// along with the keyId it encrypts under. Refreshed on TTL expiry or
-	// invalidated at the start of reencryptFile. Touched only from
-	// encodeRecordLine; appendRecords and reencryptFile call it under ioMu,
-	// compactFile relies on the logWorker single-goroutine invariant for
-	// non-overlap with appendRecords.
+	// invalidated at the start of rewriteForDroppedKeys. Guarded by ioMu.
 	writer cachedWriter
 
 	// readers caches decryption callbacks by keyId. Populated lazily by
