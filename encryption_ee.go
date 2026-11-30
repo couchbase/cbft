@@ -1263,18 +1263,13 @@ func processPath(p string) (string, string, string, string, error) {
 		// a bucket key and context is the filename and directories after
 		// the pindex name
 		if err == nil && pindexName != "" {
-			// pindex names are in the format bucketName.indexType.indexUUID, so we can
-			// obtain the bucket name just by splitting
-			pindexParts := strings.Split(pindexName, ".")
-			var bucketName string
-			if len(pindexParts) < 3 {
+			bucketName, _ := getKeyspaceFromScopedIndexName(pindexName)
+			if bucketName == "" {
 				bucketName, err = nonScopedIndexSourceName(pindexName)
 				if err != nil {
 					return "", "", "", "", fmt.Errorf("invalid pindex name extracted: %s from path: %s, err: %v",
 						pindexName, p, err)
 				}
-			} else {
-				bucketName = pindexParts[0]
 			}
 			context := normalizePathContext(strings.Join(parts[i+1:], "/"))
 			return bucketKeyType, bucketName, context, pindexName, nil
