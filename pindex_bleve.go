@@ -13,6 +13,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -606,6 +607,10 @@ func PrepareIndexDef(mgr *cbgt.Manager, indexDef *cbgt.IndexDef) (
 	}
 
 	if CurrentNodeDefsFetcher == nil {
+		err := fillSegmentVersion(mgr, indexDef)
+		if err != nil {
+			return nil, cbgt.NewInternalServerError("PrepareIndex, err: %v", err)
+		}
 		rv, err := LimitIndexDef(mgr, indexDef)
 		if err != nil {
 			return rv, cbgt.NewBadRequestError("%v", err)
@@ -918,6 +923,23 @@ func PrepareIndexDef(mgr *cbgt.Manager, indexDef *cbgt.IndexDef) (
 		indexDef.SourceParams = string(updatedSourceParams)
 	}
 
+	// an update that does not set a segment version keeps the existing
+	// index's version
+	var keepVersionUnset bool
+	if _, ok := bp.Store["segmentVersion"]; !ok {
+		v, exists, err := existingIndexSegmentVersion(mgr, indexDef.Name)
+		if err != nil {
+			return nil, cbgt.NewInternalServerError("PrepareIndex, err: %v", err)
+		}
+		if exists {
+			if v != nil {
+				bp.Store["segmentVersion"] = v
+			} else {
+				keepVersionUnset = true
+			}
+		}
+	}
+
 	segmentVersionSupported := cbgt.IsFeatureSupportedByCluster(
 		FeatureBlevePreferredSegmentVersion, nodeDefs)
 	// if segment version is specified then perform the validations.
@@ -952,7 +974,7 @@ func PrepareIndexDef(mgr *cbgt.Manager, indexDef *cbgt.IndexDef) (
 			return nil, cbgt.NewBadRequestError("PrepareIndex, err: segmentVersion %v "+
 				"should be a numeric value", v)
 		}
-	} else {
+	} else if !keepVersionUnset {
 		// if no zap version is specified then assume the preferred
 		// zap version for newer indexes in a sufficiently advanced
 		// cluster, else consider the default zap version.
@@ -985,6 +1007,87 @@ func PrepareIndexDef(mgr *cbgt.Manager, indexDef *cbgt.IndexDef) (
 		return rv, cbgt.NewInternalServerError("%v", err)
 	}
 	return rv, nil
+}
+
+// returns the segment version in the definition of the existing index of the
+// given name, and whether that index exists.
+func existingIndexSegmentVersion(mgr *cbgt.Manager, indexName string) (
+	interface{}, bool, error) {
+	if mgr == nil {
+		return nil, false, nil
+	}
+	indexDef, err := mgr.CheckAndGetIndexDef(indexName, true)
+	if errors.Is(err, cbgt.ErrNoIndexDefs) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if indexDef == nil {
+		return nil, false, nil
+	}
+	var params struct {
+		Store map[string]interface{} `json:"store"`
+	}
+	if err = json.Unmarshal([]byte(indexDef.Params), &params); err != nil {
+		return nil, true, nil
+	}
+	return params.Store["segmentVersion"], true, nil
+}
+
+// sets the segment version of an index definition that has none
+func fillSegmentVersion(mgr *cbgt.Manager, indexDef *cbgt.IndexDef) error {
+	// only the store's segment version is changed, the rest of the
+	// params are kept as they are, and a definition without any params
+	// is left without them
+	if len(indexDef.Params) == 0 {
+		return nil
+	}
+	params := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(indexDef.Params), &params); err != nil {
+		// left for index creation to report
+		return nil
+	}
+	store := map[string]interface{}{}
+	if raw, ok := params["store"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &store); err != nil {
+			return nil
+		}
+	}
+	if _, ok := store["segmentVersion"]; ok {
+		return nil
+	}
+
+	v, exists, err := existingIndexSegmentVersion(mgr, indexDef.Name)
+	if err != nil {
+		return err
+	}
+	if exists {
+		if v == nil {
+			return nil
+		}
+		store["segmentVersion"] = v
+	} else {
+		store["segmentVersion"] = blevePreferredZapVersion
+	}
+
+	if params["store"], err = json.Marshal(store); err != nil {
+		return err
+	}
+	updatedParams, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	indexDef.Params = string(updatedParams)
+	return nil
+}
+
+// returns the segment version of an index from its store params
+func effectiveSegmentVersion(store map[string]interface{}) int {
+	if v, ok := store["segmentVersion"].(float64); ok {
+		return int(v)
+	}
+	return bleveLegacyZapVersion
 }
 
 func ValidateBleve(indexType, indexName, indexParams string) error {
@@ -4054,6 +4157,12 @@ func reloadableIndexDefParamChange(paramPrev, paramCur string) cbgt.ResultCode {
 
 	// check for any changes in the spatial engines.
 	if bpPrev.Store["spatialPlugin"] != bpCur.Store["spatialPlugin"] {
+		return ""
+	}
+
+	// an index reopened in place keeps the segment version of its files,
+	// so a segment version change needs a rebuild
+	if effectiveSegmentVersion(bpPrev.Store) != effectiveSegmentVersion(bpCur.Store) {
 		return ""
 	}
 
