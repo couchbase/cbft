@@ -43,6 +43,7 @@ func (w *logWriter) logFilePath() string {
 // getOrRefreshWriter returns the current cached writer, refreshing via
 // WriterHook on TTL expiry. When WriterHook is unset the slot caches a
 // negative result so subsequent writes during the TTL window skip the check.
+// The caller must hold ioMu.
 func (w *logWriter) getOrRefreshWriter() (cachedWriter, error) {
 	if !w.writer.initTimestamp.IsZero() &&
 		time.Since(w.writer.initTimestamp) <= writerCallbackTTL {
@@ -317,14 +318,18 @@ func (w *logWriter) appendRecords(records []*record) (int, error) {
 
 // compactFile rewrites the entire file with the provided records (chronological).
 // Called without holding w.mu. Returns number of records written.
+// Holds ioMu so it never overlaps rewriteForDroppedKeys.
 func (w *logWriter) compactFile(records []*record) (int, error) {
 	filePath := w.logFilePath()
 	// Use the "temp" suffix (no period) so the encryption manager's
 	// processPath trims it back to the canonical context.
 	tmpPath := filePath + "temp"
 
+	w.ioMu.Lock()
+	defer w.ioMu.Unlock()
+
 	// Close append file before compaction.
-	_ = w.closeAppendFile()
+	_ = w.closeAppendFileLocked()
 
 	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
 	if err != nil {
@@ -367,7 +372,7 @@ func (w *logWriter) compactFile(records []*record) (int, error) {
 	shouldCleanup = false
 
 	// Reopen append file after compaction.
-	if err := w.openAppendFile(); err != nil {
+	if err := w.openAppendFileLocked(); err != nil {
 		log.Warnf("search_history: failed to reopen append file: %v", err)
 	}
 	return written, nil
