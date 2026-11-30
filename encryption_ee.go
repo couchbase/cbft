@@ -1126,8 +1126,7 @@ type pindexInfo struct {
 // zap segments older than v17 carry no file writer id and are always
 // written unencrypted. Every file of such a pindex is kept unencrypted.
 func (pi pindexInfo) encryptable() bool {
-	return pi.segmentVersion == 0 ||
-		pi.segmentVersion >= bleveHierarchicalNestedBinaryVectorGeoV2ZapVersion
+	return pi.segmentVersion >= bleveHierarchicalNestedBinaryVectorGeoV2ZapVersion
 }
 
 func newPIndexSourceStore(mgr *cbgt.Manager) *pindexSourceStore {
@@ -1222,9 +1221,14 @@ func (ps *pindexSourceStore) resolvePIndexInfo(pindexName string) (
 			"pindex %s: %w", pindexName, err)
 	}
 
+	segmentVersion := int(params.Store.SegmentVersion)
+	if segmentVersion == 0 {
+		segmentVersion = bleveLegacyZapVersion
+	}
+
 	return pindexInfo{
 		sourceName:     sourceName,
-		segmentVersion: int(params.Store.SegmentVersion),
+		segmentVersion: segmentVersion,
 	}, nil
 }
 
