@@ -269,11 +269,12 @@ func newTLSConfig(config *tls.Config) *tls.Config {
 				rv.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
 					return cbauth.CRLsValidate(rawCerts, verifiedChains, cbauth.CRLScopeClientAuth)
 				}
+				rv.VerifyConnection = resumedCRLCheck(cbauth.CRLsValidate)
 			} else {
-				rv.ClientAuth = tls.NoClientCert
+				disableClientAuth(rv)
 			}
 		} else {
-			rv.ClientAuth = tls.NoClientCert
+			disableClientAuth(rv)
 		}
 	} else {
 		rv.Certificates = make([]tls.Certificate, 1)
@@ -285,6 +286,34 @@ func newTLSConfig(config *tls.Config) *tls.Config {
 	}
 
 	return rv
+}
+
+// clears the client certificate checks carried over from a previous config
+func disableClientAuth(config *tls.Config) {
+	config.ClientAuth = tls.NoClientCert
+	config.ClientCAs = nil
+	config.VerifyPeerCertificate = nil
+	config.VerifyConnection = nil
+}
+
+type crlValidator func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate,
+	scope cbauth.CRLScope) error
+
+// MB-75751: crypto/tls does not call VerifyPeerCertificate on a resumed
+// handshake (TLS 1.2 session ticket or TLS 1.3 PSK), so a client certificate
+// revoked after its session was cached would keep being accepted. Re-check the
+// CRL in VerifyConnection, which runs on every handshake, for resumed ones.
+func resumedCRLCheck(validate crlValidator) func(tls.ConnectionState) error {
+	return func(cs tls.ConnectionState) error {
+		if !cs.DidResume || len(cs.PeerCertificates) == 0 {
+			return nil
+		}
+		rawCerts := make([][]byte, len(cs.PeerCertificates))
+		for i, c := range cs.PeerCertificates {
+			rawCerts[i] = c.Raw
+		}
+		return validate(rawCerts, cs.VerifiedChains, cbauth.CRLScopeClientAuth)
+	}
 }
 
 // -----------------------------------------------------------------------------
