@@ -169,3 +169,70 @@ func TestScopeCollectionTypeMappingsErrorCases(t *testing.T) {
 		}
 	}
 }
+
+func TestVectorTypeMappingFilter(t *testing.T) {
+	vecField := func(typ string) *mapping.FieldMapping {
+		fm := mapping.NewTextFieldMapping()
+		fm.Type = typ
+		return fm
+	}
+	docWith := func(name string, child *mapping.DocumentMapping) *mapping.DocumentMapping {
+		dm := mapping.NewDocumentStaticMapping()
+		dm.AddSubDocumentMapping(name, child)
+		return dm
+	}
+	leaf := func(typ string) *mapping.DocumentMapping {
+		dm := mapping.NewDocumentStaticMapping()
+		dm.AddFieldMapping(vecField(typ))
+		return dm
+	}
+	disabled := func(dm *mapping.DocumentMapping) *mapping.DocumentMapping {
+		dm.Enabled = false
+		return dm
+	}
+
+	tests := []struct {
+		title   string
+		dm      *mapping.DocumentMapping
+		exclude bool
+	}{
+		{"nil mapping", nil, true},
+		{"no fields", mapping.NewDocumentStaticMapping(), true},
+		{"top-level text field", docWith("name", leaf("text")), true},
+		{"top-level vector", docWith("embedding", leaf("vector")), false},
+		{"top-level vector_base64", docWith("embedding", leaf("vector_base64")), false},
+		// MB-76285: vector inside a JSON object must qualify for training
+		{"vector one level down",
+			docWith("product", docWith("embedding", leaf("vector"))), false},
+		{"vector_base64 two levels down",
+			docWith("a", docWith("b", docWith("emb", leaf("vector_base64")))), false},
+		{"nested text only",
+			docWith("product", docWith("name", leaf("text"))), true},
+		{"disabled type mapping",
+			disabled(docWith("embedding", leaf("vector"))), true},
+		{"vector under disabled child",
+			docWith("product", disabled(docWith("embedding", leaf("vector")))), true},
+		{"disabled vector leaf",
+			docWith("product", docWith("embedding", disabled(leaf("vector")))), true},
+	}
+
+	for _, test := range tests {
+		if got := vectorTypeMappingFilter(test.dm); got != test.exclude {
+			t.Errorf("%s: expected exclude=%v, got %v", test.title, test.exclude, got)
+		}
+	}
+
+	// end to end: a collection whose only vector is nested must be returned
+	im := mapping.NewIndexMapping()
+	im.DefaultMapping.Enabled = false
+	im.AddDocumentMapping("lab.items",
+		docWith("product", docWith("embedding", leaf("vector"))))
+	im.AddDocumentMapping("lab.other", docWith("name", leaf("text")))
+	scope, colls, _, err := getScopeCollTypeMappings(im, false, vectorTypeMappingFilter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope != "lab" || !reflect.DeepEqual(colls, []string{"items"}) {
+		t.Errorf("expected scope lab, collections [items]; got %q, %v", scope, colls)
+	}
+}

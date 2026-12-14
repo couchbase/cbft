@@ -199,18 +199,32 @@ func getSynonymCollectionsFromMapping(im *mapping.IndexMappingImpl) []string {
 	return rv
 }
 
+// vectorTypeMappingFilter is an exclude filter for getScopeCollTypeMappings:
+// it returns true (exclude) for a type mapping that maps no vector field at
+// any depth, so that only collections with vector fields are considered for
+// training.
 func vectorTypeMappingFilter(dm *mapping.DocumentMapping) bool {
+	return !hasVectorField(dm)
+}
+
+// hasVectorField reports whether dm, or any enabled child mapping beneath it,
+// maps a vector or vector_base64 field. by walking recursively so that vectors
+// inside JSON objects are found as well as top-level ones
+func hasVectorField(dm *mapping.DocumentMapping) bool {
 	if dm == nil || !dm.Enabled {
-		return true
+		return false
 	}
-	for _, fm := range dm.Properties {
-		for _, f := range fm.Fields {
-			if f.Type == "vector" || f.Type == "vector_base64" {
-				return false
-			}
+	for _, f := range dm.Fields {
+		if f != nil && (f.Type == "vector" || f.Type == "vector_base64") {
+			return true
 		}
 	}
-	return true
+	for _, child := range dm.Properties {
+		if hasVectorField(child) {
+			return true
+		}
+	}
+	return false
 }
 
 // getScopeCollTypeMappings will return a deduplicated
