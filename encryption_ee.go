@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -147,6 +148,9 @@ func NewEncryptionManager(mgr *cbgt.Manager) (*encryptionManager, error) {
 			if prevOnDelete != nil {
 				prevOnDelete(pindexName)
 			}
+			// a removed pindex no longer needs the keys imported with it
+			encryptionManagerInstance.keyStore.releaseImportedKeys(
+				map[string]struct{}{pindexName: {}}, 0, math.MaxUint64)
 			encryptionManagerInstance.pindexChanged(pindexName)
 		}
 	})
@@ -745,15 +749,27 @@ type keyStore struct {
 	// signals the monitor to refresh the keys in use cache outside of its
 	// regular interval.
 	refreshCh chan struct{}
+
+	// keys imported with file-copied pindexes. ns_server garbage collects
+	// keys as part of the import itself, while the copied pindex can only be
+	// scanned for keys in use once it is opened, after the import. These keys
+	// are reported in use from before the import until a keys in use refresh
+	// has read the pindex's opened index, or the import fails, or the pindex
+	// is removed (MB-76253).
+	importedKeysLock sync.Mutex
+	importedKeys     map[string]map[string]map[string]uint64
+	// incremented by every addImportedKeys
+	importedKeysGen uint64
 }
 
 // Initializes the key store and starts the monitor for active keys.
 func newKeyStore(mgr *cbgt.Manager) *keyStore {
 	ks := &keyStore{
-		keys:      make(map[string]*cbauth.EncrKeysInfo),
-		newKeys:   make(map[string]map[string]struct{}),
-		refreshCh: make(chan struct{}, 1),
-		mgr:       mgr,
+		keys:         make(map[string]*cbauth.EncrKeysInfo),
+		newKeys:      make(map[string]map[string]struct{}),
+		refreshCh:    make(chan struct{}, 1),
+		importedKeys: make(map[string]map[string]map[string]uint64),
+		mgr:          mgr,
 	}
 	ks.keysInUseCache.Store(&map[string]map[string]struct{}{})
 
@@ -888,9 +904,16 @@ func (ks *keyStore) refreshKeysInUseCache() {
 			"update skipped")
 	}
 
+	// keys imported up to this point, for the pindexes whose opened index this
+	// refresh reads, are covered by it.
+	importedGen := ks.importedKeysGeneration()
+
 	// get the current list of pindexes
 	curKeyMap := make(map[string]map[string]struct{})
 	_, pIndexes := ks.mgr.CurrentMaps()
+
+	// pindexes whose opened bleve index was read by this refresh
+	read := make(map[string]struct{}, len(pIndexes))
 
 	// obtain keys in use from all pindexes as well as their meta files
 	// all errors are logged and skipped to ensure keys refresh still completes
@@ -911,6 +934,12 @@ func (ks *keyStore) refreshKeysInUseCache() {
 			log.Printf("keyStore: failed to get writer ids in use for pindex %s: %v",
 				pIndex.Name, err)
 			continue
+		}
+		// nil ids mean no opened index was read: the dest is closed, or still
+		// holds the no-op index of a file copy in progress. An opened bleve
+		// index always reports at least its meta file's writer id.
+		if keysInUse != nil {
+			read[pIndex.Name] = struct{}{}
 		}
 
 		for key := range keysInUse {
@@ -991,6 +1020,10 @@ func (ks *keyStore) refreshKeysInUseCache() {
 
 	// update the keys in use cache with the new list of keys in use
 	ks.keysInUseCache.Store(&curKeyMap)
+
+	// the cache now holds the keys in use by the opened indexes that were read,
+	// so the keys imported with them no longer need reporting separately.
+	ks.releaseImportedKeys(read, 0, importedGen)
 }
 
 // returns the file writer ids in use by the dest's bleve index. The read lock
@@ -1041,7 +1074,83 @@ func (ks *keyStore) getKeysInUse(keyType, bucketUUID string) (map[string]struct{
 		}
 	}
 
+	// keys imported with file-copied pindexes that the cache may not cover yet
+	ks.addImportedKeysInUse(keyType+bucketUUID, keysMap)
+
 	return keysMap, nil
+}
+
+// adds the keys imported with file-copied pindexes for identifier to keysMap
+func (ks *keyStore) addImportedKeysInUse(identifier string,
+	keysMap map[string]struct{}) {
+	ks.importedKeysLock.Lock()
+	for _, keyIds := range ks.importedKeys[identifier] {
+		for keyId := range keyIds {
+			keysMap[keyId] = struct{}{}
+		}
+	}
+	ks.importedKeysLock.Unlock()
+}
+
+// starts reporting keyIds in use for the file-copied pindex. Must be called
+// before the keys are imported. Returns the generation the keys were added at.
+func (ks *keyStore) addImportedKeys(pindexName, keyType, bucketUUID string,
+	keyIds []string) uint64 {
+	ks.importedKeysLock.Lock()
+	defer ks.importedKeysLock.Unlock()
+
+	ks.importedKeysGen++
+	identifier := keyType + bucketUUID
+	if ks.importedKeys[identifier] == nil {
+		ks.importedKeys[identifier] = make(map[string]map[string]uint64)
+	}
+	if ks.importedKeys[identifier][pindexName] == nil {
+		ks.importedKeys[identifier][pindexName] = make(map[string]uint64,
+			len(keyIds))
+	}
+	for _, keyId := range keyIds {
+		ks.importedKeys[identifier][pindexName][keyId] = ks.importedKeysGen
+	}
+	return ks.importedKeysGen
+}
+
+// returns the generation of the latest imported keys
+func (ks *keyStore) importedKeysGeneration() uint64 {
+	ks.importedKeysLock.Lock()
+	defer ks.importedKeysLock.Unlock()
+	return ks.importedKeysGen
+}
+
+// stops reporting the keys imported with the given pindexes in use, if they
+// were added at a generation from fromGen to toGen inclusive
+func (ks *keyStore) releaseImportedKeys(pindexNames map[string]struct{},
+	fromGen, toGen uint64) {
+	ks.importedKeysLock.Lock()
+	for identifier, pindexKeys := range ks.importedKeys {
+		for pindexName := range pindexNames {
+			keyIds := pindexKeys[pindexName]
+			for keyId, gen := range keyIds {
+				if gen >= fromGen && gen <= toGen {
+					delete(keyIds, keyId)
+				}
+			}
+			if keyIds != nil && len(keyIds) == 0 {
+				delete(pindexKeys, pindexName)
+			}
+		}
+		if len(pindexKeys) == 0 {
+			delete(ks.importedKeys, identifier)
+		}
+	}
+	ks.importedKeysLock.Unlock()
+}
+
+// returns the key id of a key file imported with a file-copied pindex. Key
+// files are named <keyId>.key.<n>, with a "_KEY" suffix while in transfer.
+func keyIdFromKeyFileName(name string) string {
+	name = strings.TrimSuffix(name, "_KEY")
+	keyId, _, _ := strings.Cut(name, ".")
+	return keyId
 }
 
 func (ks *keyStore) getAllKeysInUse() (map[string][]string, error) {
@@ -1804,14 +1913,18 @@ func (em *encryptionManager) importEncryptionKeys(path string) error {
 
 	// gather the paths of all the keys present in the temporary location to import them to cbauth
 	keyPaths := make([]string, 0, len(dirChildren))
+	keyIds := make([]string, 0, len(dirChildren))
 	for _, child := range dirChildren {
 		if !child.IsDir() {
 			keyPaths = append(keyPaths, filepath.Join(keysPath, child.Name()))
+			if keyId := keyIdFromKeyFileName(child.Name()); keyId != "" {
+				keyIds = append(keyIds, keyId)
+			}
 		}
 	}
 
 	// process the path to obtain the key type and bucket name for which we need to import the keys
-	keyType, bucketName, _, _, err := processPath(path)
+	keyType, bucketName, _, pindexName, err := processPath(path)
 	if err != nil {
 		return err
 	}
@@ -1828,10 +1941,28 @@ func (em *encryptionManager) importEncryptionKeys(path string) error {
 		BucketUUID: bucketUUID,
 	}
 
+	// report the keys in use before importing them. ns_server garbage collects
+	// the keys as part of the import, before ImportEncryptionKeys returns, and
+	// retires any key no service reports in use, while the copied pindex can
+	// only be scanned for keys in use once opened, after the import
+	// (MB-76253).
+	var importedGen uint64
+	if pindexName != "" && len(keyIds) > 0 {
+		importedGen = em.keyStore.addImportedKeys(pindexName, keyType,
+			bucketUUID, keyIds)
+		log.Printf("encryptionManager: pindex %s importing keys %v for key "+
+			"data %v", pindexName, keyIds, dataType)
+	}
+
 	// import the keys present in the temporary location to cbauth for the bucket.
 	// This will make the keys available for use by the pindex after rebalance is complete
 	err = cbauth.ImportEncryptionKeys(keyPaths, dataType, importKeyTimeout)
 	if err != nil {
+		// stop reporting the keys this import added, and only those
+		if importedGen != 0 {
+			em.keyStore.releaseImportedKeys(
+				map[string]struct{}{pindexName: {}}, importedGen, importedGen)
+		}
 		return fmt.Errorf("failed to import encryption keys: %w", err)
 	}
 
