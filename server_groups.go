@@ -188,12 +188,11 @@ func (st *serverGroupTracker) handleServerGroupUpdates() {
 				if err != nil {
 					log.Warnf("server_groups: CfgSetNodeDefs failed, for"+
 						" kind: %s, err: %v", kind, err)
-					break
+					continue
 				}
 
 				st.prevRev = rev
 				log.Printf("server_groups: nodeDefs updated for kind: %s", kind)
-				break
 			}
 
 			if len(msgs) > 0 {
