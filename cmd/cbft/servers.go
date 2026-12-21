@@ -81,6 +81,9 @@ func (s *serverCache) getHTTPServer(https bool, bindHTTP, nwp string,
 		bindHTTP = "localhost" + bindHTTP
 	}
 
+	s.m.Lock()
+	defer s.m.Unlock()
+
 	for _, server := range s.httpServers {
 		if server.https == https && server.server.Addr == bindHTTP &&
 			server.nwp == nwp &&
@@ -156,6 +159,9 @@ func (s *serverCache) getGRPCServer(ssl bool, bindGRPC string,
 	if bindGRPC[0] == ':' {
 		bindGRPC = "localhost" + bindGRPC
 	}
+
+	s.m.Lock()
+	defer s.m.Unlock()
 
 	for _, server := range s.grpcServers {
 		if server.bindGRPC == bindGRPC && server.ssl == ssl &&
