@@ -114,8 +114,10 @@ func startGrpcServer(mgr *cbgt.Manager, bindGRPC string,
 	}
 
 	setupGRPCServer := func(listener net.Listener, nwp string, address string) {
+		// Register synchronously so that the server is visible in the
+		// serversCache to subsequent lookups before Serve(..) begins.
+		s := serversCache.registerNewGRPCServer(nwp, address, ssl, authType)
 		go func(nwp string, listener net.Listener) {
-			s := serversCache.registerNewGRPCServer(nwp, address, ssl, authType)
 			searchSrv := &cbft.SearchService{}
 			searchSrv.SetManager(mgr)
 			pb.RegisterSearchServiceServer(s.server, searchSrv)
