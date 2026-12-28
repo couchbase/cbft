@@ -12,8 +12,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"testing"
+
+	"github.com/couchbase/cbgt"
 )
 
 func TestBleveDocConfigDetermineType(t *testing.T) {
@@ -152,6 +155,65 @@ func TestBleveDocConfigDetermineType(t *testing.T) {
 		}
 	}
 
+}
+
+func TestBuildDocumentExType(t *testing.T) {
+	// The UID's first byte is the letter 'a', which a regexp could match.
+	const collUID = uint32(0x61)
+	collUIDBytes := make([]byte, 4)
+	binary.LittleEndian.PutUint32(collUIDBytes, collUID)
+	extras := append(make([]byte, 4), collUIDBytes...)
+
+	singleColl := map[uint32]*collMetaField{
+		collUID: {scopeDotColl: "s.c1", typeMappings: []string{"hotel"}, value: "_$8_$61"},
+	}
+	multiColl := map[uint32]*collMetaField{
+		collUID: singleColl[collUID],
+		0x62:    {scopeDotColl: "s.c2", typeMappings: []string{"hotel"}, value: "_$8_$62"},
+	}
+
+	configs := []BleveDocumentConfig{
+		{Mode: "scope.collection.docid_prefix", DocIDPrefixDelim: "-"},
+		{Mode: "scope.collection.docid_regexp", DocIDRegexp: regexp.MustCompile(`^[a-z]+`)},
+		{Mode: "scope.collection.docid_regexp", DocIDRegexp: regexp.MustCompile(`[a-z]+`)},
+		{Mode: "scope.collection.type_field", TypeField: "type"},
+	}
+
+	docs := []struct {
+		key, val, expectedType string
+	}{
+		{"hotel-1", `{"type":"hotel"}`, "s.c1.hotel"},
+		{"air-1", `{"type":"air"}`, "s.c1"}, // no type mapping for "air"
+	}
+
+	for _, config := range configs {
+		for _, collections := range []map[uint32]*collMetaField{singleColl, multiColl} {
+			config.CollPrefixLookup = collections
+
+			for _, doc := range docs {
+				name := fmt.Sprintf("mode: %s, regexp: %v, collections: %d, key: %s",
+					config.Mode, config.DocIDRegexp, len(collections), doc.key)
+
+				bdoc, key, err := config.BuildDocumentEx([]byte(doc.key), []byte(doc.val),
+					"_default", cbgt.DEST_EXTRAS_TYPE_GOCBCORE_SCOPE_COLLECTION, nil, extras)
+				if err != nil {
+					t.Fatalf("%s, unexpected err: %v", name, err)
+				}
+
+				if bdoc.Type() != doc.expectedType {
+					t.Errorf("%s, expected type: %q, got: %q", name, doc.expectedType, bdoc.Type())
+				}
+
+				expectedKey := doc.key
+				if len(collections) > 1 {
+					expectedKey = string(collUIDBytes) + doc.key
+				}
+				if string(key) != expectedKey {
+					t.Errorf("%s, expected key: %q, got: %q", name, expectedKey, key)
+				}
+			}
+		}
+	}
 }
 
 func TestBuildXattrs(t *testing.T) {
