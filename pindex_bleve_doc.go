@@ -302,13 +302,16 @@ func (b *BleveDocumentConfig) BuildDocumentEx(key, val []byte,
 		v[xattrsMappingName] = xattrs
 	}
 
+	// The document's type is to be determined from its original key, without
+	// the collection prefix added below.
+	origKey := key
 	if cmf != nil && len(b.CollPrefixLookup) > 1 {
 		// more than 1 collection indexed
 		key = append(collectionId, key...)
 		v[CollMetaFieldName] = cmf.value
 	}
 
-	bdoc := b.BuildDocumentFromObj(key, v, defaultType)
+	bdoc := b.BuildDocumentFromObj(origKey, v, defaultType)
 	if !b.legacyMode && cmf != nil {
 		typ := cmf.scopeDotColl
 		// there could be multiple type mappings under a single collection.
